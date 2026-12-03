@@ -4,6 +4,7 @@ import copy
 import hashlib
 import io
 import json
+import math
 import platform
 import subprocess
 import sys
@@ -29,8 +30,9 @@ def parser():
     p.add_argument('--underwater-manifest', type=Path)
     p.add_argument('--inair-manifest', type=Path)
     p.add_argument('--vgg-weights', type=Path)
-    p.add_argument('--g-init', choices=['constructor', 'author-normal'],
-                   help='Explicit assumption: author Stage 1 initialization is unavailable')
+    p.add_argument('--g-init', choices=['constructor', 'author-normal', 'author-factory'],
+                   help='author-factory uses the published device-first normal(0,0.02) initialization')
+    p.add_argument('--ranking-protocol', choices=['legacy', 'author-backup'], default='legacy')
     p.add_argument('--output-root', required=True, type=Path)
     p.add_argument('--run-id', required=True)
     p.add_argument('--resume', type=Path, help='Completed-epoch checkpoint; train mode only')
@@ -42,6 +44,9 @@ def parser():
     p.add_argument('--decay-epochs', type=int, default=50)
     p.add_argument('--num-workers', type=int, default=0)
     p.add_argument('--seed', type=int, default=20261109, help='Engineering seed, not paper setting')
+    p.add_argument('--save-early', action='store_true', help='Save diagnostic SAD at global steps 0/1/10/50/100/250/1000')
+    p.add_argument('--stop-after-epoch', type=int, help='Pause after this completed absolute epoch')
+    p.add_argument('--inventory', type=Path, help='Verified preflight inventory; bind its digest to this run')
     return p
 
 
@@ -68,7 +73,7 @@ def provenance(args):
         result = subprocess.run(['git', '-C', str(repo), *arguments], capture_output=True, text=True)
         return {'returncode': result.returncode, 'output': result.stdout, 'error': result.stderr}
     files = ['stage1.py', 'train_stage1.py', 'data/stage1_dataset.py',
-             'models/vggloss.py', 'models/DenseNet.py', 'models/NEDB_IN.py',
+             'models/networks.py', 'models/vggloss.py', 'models/DenseNet.py', 'models/NEDB_IN.py',
              'models/FEM.py', 'tests/test_stage1.py', 'docs/stage1_implementation.md', 'AGENTS.md']
     return {'start_utc': now(), 'purpose': 'Stage 1 III.B equations (1)-(6)',
             'argv': sys.argv, 'cwd': str(Path.cwd()), 'executable': sys.executable,
@@ -105,7 +110,7 @@ def smoke(model, optimizer, scheduler, loader, device, run, config):
     eh = model.E.register_forward_hook(encoder_hook)
     gh = model.G.register_forward_hook(generator_hook)
     try:
-        losses = train_step(model, optimizer, xa, xu)
+        losses = train_step(model, optimizer, xa, xu, config.get('ranking_protocol', 'legacy'))
     finally:
         eh.remove()
         gh.remove()
@@ -150,6 +155,27 @@ def smoke(model, optimizer, scheduler, loader, device, run, config):
             'result': 'single batch passed; not a completed training epoch'}
 
 
+def check_generator(generator):
+    if not torch.stack([p.detach().isfinite().all() for p in generator.parameters()]).all():
+        raise RuntimeError('Nonfinite SAD parameters')
+
+
+def checkpoint_digest(path):
+    digest = sha256(path)
+    with path.with_suffix('.pth.sha256').open('x', encoding='ascii') as stream:
+        stream.write('{}  {}\n'.format(digest, path.name))
+    return digest
+
+
+def save_diagnostic(directory, generator, step, config):
+    check_generator(generator)
+    path = directory / 'step_{:06d}.pth'.format(step)
+    with path.open('xb') as stream:
+        torch.save({'kind': 'diagnostic', 'G': generator.state_dict(), 'global_step': step,
+                    'config': config}, stream)
+    checkpoint_digest(path)
+
+
 def run(args):
     if (not args.run_id or args.run_id in ('.', '..') or
             any(x in args.run_id for x in '/\\:')):
@@ -166,6 +192,8 @@ def run(args):
         raise ValueError('Smoke requires explicit underwater and in-air manifests')
     if args.mode == 'train' and (args.underwater_manifest is None or args.inair_manifest is None):
         raise ValueError('Training requires explicit approved domain manifests')
+    if args.stop_after_epoch is not None and (args.mode != 'train' or not 1 <= args.stop_after_epoch <= args.fixed_epochs + args.decay_epochs):
+        raise ValueError('stop-after-epoch must be within the training schedule')
     run_dir = args.output_root.resolve() / args.run_id
     run_dir.mkdir(parents=True, exist_ok=False)
     processed_u = processed_a = global_step = 0
@@ -211,6 +239,11 @@ def run(args):
                        'data': report, 'preprocess': 'RGB; underwater {} then crop256; inair crop256 only; [-1,1]'.format(UVTD_REFLECT_POLICY),
                        'loss': 'mean L1; per-image CHW cosine; mean hinge; margin1; weights1/0.1',
                        'sampling': 'max lengths; cyclic underwater; random air with replacement; keep tail'})
+        if args.inventory:
+            config['inventory_sha256'] = sha256(args.inventory)
+        config['ranking_protocol'] = args.ranking_protocol
+        if args.ranking_protocol == 'author-backup':
+            config['loss'] = 'mean L1 air + 0.1 water; CHW dot/(norm product + 1e-8); hinge after domain means; margin1'
         seed_everything(args.seed)
         device = torch.device(args.device)
         model = build_model(vgg, device, args.g_init)
@@ -226,7 +259,8 @@ def run(args):
             'training': config, 'device_name': torch.cuda.get_device_name(device) if device.type == 'cuda' else 'CPU',
             'cuda': torch.version.cuda, 'cudnn': torch.backends.cudnn.version(),
             'initial_G_sha256': hashlib.sha256(state_buffer.getvalue()).hexdigest(),
-            'resume': str(args.resume) if args.resume else None})
+            'resume': str(args.resume) if args.resume else None,
+            'resume_sha256': sha256(args.resume) if args.resume else None})
         if args.mode == 'smoke':
             result = smoke(model, optimizer, scheduler, loader, device, run_dir, config)
             write_json(run_dir / 'end.json', dict(result, status='smoke passed', end_utc=now(), failed=0, skipped=0))
@@ -235,25 +269,42 @@ def run(args):
         epoch = 0
         if args.resume:
             epoch, global_step = load_checkpoint(args.resume, model, optimizer, scheduler, config)
+            if epoch < 1:
+                raise ValueError('Resume requires a completed training epoch')
         total_epochs = args.fixed_epochs + args.decay_epochs
         if epoch >= total_epochs:
             raise ValueError('Checkpoint has already completed this schedule')
+        if args.stop_after_epoch is not None and args.stop_after_epoch <= epoch:
+            raise ValueError('stop-after-epoch must be later than restored epoch')
+        if args.save_early and not args.resume:
+            save_diagnostic(run_dir, model.G, 0, config)
         with open(run_dir / 'metrics.jsonl', 'x', encoding='utf-8') as metrics:
             for current in range(epoch + 1, total_epochs + 1):
                 for batch in loader:
-                    losses = train_step(model, optimizer, batch['Xa'].to(device), batch['Xu'].to(device))
+                    losses = train_step(model, optimizer, batch['Xa'].to(device), batch['Xu'].to(device), args.ranking_protocol)
+                    if not all(math.isfinite(value) for value in losses.values()):
+                        raise RuntimeError('Nonfinite Stage 1 metric')
                     global_step += 1
                     processed_u += len(batch['Xu'])
                     processed_a += len(batch['Xa'])
                     record = dict(losses, epoch=current, global_step=global_step,
                                   lr=optimizer.param_groups[0]['lr'])
                     metrics.write(json.dumps(record) + '\n')
+                    if args.save_early and global_step in (1, 10, 50, 100, 250, 1000):
+                        save_diagnostic(run_dir, model.G, global_step, config)
                 metrics.flush()
+                check_generator(model.G)
                 scheduler.step()  # Only after all optimizer updates in this epoch.
                 checkpoint = run_dir / 'epoch_{:04d}.pth'.format(current)
                 save_checkpoint(checkpoint, model, optimizer, scheduler, current, global_step, config)
+                digest = checkpoint_digest(checkpoint)
                 print(json.dumps({'completed_epoch': current, 'global_step': global_step,
-                                  'checkpoint_sha256': sha256(checkpoint)}))
+                                  'checkpoint_sha256': digest}), flush=True)
+                if current < total_epochs and (current == args.stop_after_epoch or (run_dir/'STOP_AFTER_EPOCH').exists()):
+                    write_json(run_dir/'end.json', dict(status='paused at epoch boundary', end_utc=now(),
+                               epoch=current, global_step=global_step, checkpoint_sha256=digest,
+                               processed_underwater=processed_u, processed_inair=processed_a, failed=0, skipped=0))
+                    return
         write_json(run_dir / 'end.json', {'end_utc': now(), 'status': 'completed', 'global_step': global_step,
                    'processed_underwater': processed_u, 'processed_inair': processed_a, 'failed': 0, 'skipped': 0})
     except Exception as exc:

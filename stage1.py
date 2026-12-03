@@ -21,20 +21,35 @@ def validate_image(x):
         raise ValueError('Expected finite images in [-1,1]')
 
 
-def ranking_loss(sa, su):
+def ranking_loss(sa, su, protocol='legacy'):
+    if protocol == 'author-backup':
+        return F.relu(1.0 - (sa.mean() - su.mean()))
+    if protocol != 'legacy':
+        raise ValueError('Unknown Stage 1 ranking protocol: {}'.format(protocol))
     return F.relu(1.0 - sa + su).mean()
 
 
-def stage1_losses(xa, xu, reconstructed_a, reconstructed_u):
+def author_similarity(x, y):
+    # Same denominator as the backup. vector_norm defines a zero subgradient
+    # at the origin, where backward through sqrt(sum(x**2)) is undefined.
+    dims = (1, 2, 3)
+    denominator = torch.linalg.vector_norm(x, dim=dims) * torch.linalg.vector_norm(y, dim=dims)
+    return (x * y).sum(dim=dims) / (denominator + 1e-8)
+
+
+def stage1_losses(xa, xu, reconstructed_a, reconstructed_u, protocol='legacy'):
     for x in (xa, xu, reconstructed_a, reconstructed_u):
         validate_image(x)
         if x.shape != xa.shape:
             raise ValueError('All four Stage 1 image batches must have equal shapes')
-    # Per-image CHW cosine, then per-image hinge, then batch mean.
-    sa = F.cosine_similarity(xa.flatten(1), reconstructed_a.flatten(1), dim=1)
-    su = F.cosine_similarity(xu.flatten(1), reconstructed_u.flatten(1), dim=1)
+    if protocol == 'author-backup':
+        sa = author_similarity(xa, reconstructed_a)
+        su = author_similarity(xu, reconstructed_u)
+    else:
+        sa = F.cosine_similarity(xa.flatten(1), reconstructed_a.flatten(1), dim=1)
+        su = F.cosine_similarity(xu.flatten(1), reconstructed_u.flatten(1), dim=1)
     rec_a, rec_u = F.l1_loss(reconstructed_a, xa), F.l1_loss(reconstructed_u, xu)
-    sr = ranking_loss(sa, su)
+    sr = ranking_loss(sa, su, protocol)
     return {'rec_a': rec_a, 'rec_u': rec_u, 'sr': sr,
             'total': sr + rec_a + 0.1 * rec_u, 'sa': sa.mean(), 'su': su.mean()}
 
@@ -63,6 +78,14 @@ def build_model(vgg_weights, device, g_init):
     from models.vggloss import Vgg19_out
     from models.DenseNet import SAD
     encoder = Vgg19_out(weight_path=str(vgg_weights), device=device)
+    if g_init == 'author-factory':
+        from models.networks import define_G
+        device = torch.device(device)
+        ids = [] if device.type == 'cpu' else [device.index if device.index is not None else torch.cuda.current_device()]
+        generator = define_G(3, 3, 64, 'SAD', init_type='normal', init_gain=0.02, gpu_ids=ids)
+        if isinstance(generator, nn.DataParallel):
+            generator = generator.module
+        return Stage1(encoder, generator)
     generator = SAD()
     if g_init == 'author-normal':
         from models.networks import init_weights
@@ -129,7 +152,14 @@ def save_checkpoint(path, model, optimizer, scheduler, epoch, global_step, confi
 def load_checkpoint(path, model, optimizer, scheduler, config):
     # This is a trusted local training checkpoint (contains Python/NumPy RNG).
     checkpoint = torch.load(path, map_location='cpu', weights_only=False)
-    if checkpoint['config'] != config:
+    if checkpoint.get('kind') == 'diagnostic' or 'optimizer' not in checkpoint:
+        raise ValueError('Only a completed epoch checkpoint can resume training')
+    saved_config = dict(checkpoint['config'])
+    requested_config = dict(config)
+    # Historical Stage 1 checkpoints predate the explicit protocol field.
+    saved_config.setdefault('ranking_protocol', 'legacy')
+    requested_config.setdefault('ranking_protocol', 'legacy')
+    if saved_config != requested_config:
         raise ValueError('Checkpoint training configuration/data/VGG fingerprint mismatch')
     model.G.load_state_dict(checkpoint['G'], strict=True)
     optimizer.load_state_dict(checkpoint['optimizer'])
@@ -150,11 +180,11 @@ def validate_gradients(grads):
         raise RuntimeError('All generator gradients are zero')
 
 
-def train_step(model, optimizer, xa, xu):
+def train_step(model, optimizer, xa, xu, protocol='legacy'):
     model.train()
     optimizer.zero_grad(set_to_none=True)
     ya, yu = model(xa, xu)
-    losses = stage1_losses(xa, xu, ya, yu)
+    losses = stage1_losses(xa, xu, ya, yu, protocol)
     losses['total'].backward()
     grads = [p.grad for p in model.G.parameters() if p.grad is not None]
     validate_gradients(grads)
