@@ -33,3 +33,5 @@ checkpoints/**/train_opt.txt
 
 # Stage 1 comparison experiment results
 /compare-*/
+/stage1-epoch*/
+/stage1-p1*/

@@ -1,0 +1,54 @@
+{
+  "losses": {
+    "rec_a": 0.487703412771225,
+    "rec_u": 0.4920840263366699,
+    "sr": 1.2738332748413086,
+    "total": 1.810745120048523,
+    "sa": -0.19133904576301575,
+    "su": 0.08249416947364807
+  },
+  "Xu_paths": [
+    "/data/czy/datasets/UVTD_import/UVTD/Raw/1748.bmp",
+    "/data/czy/datasets/UVTD_import/UVTD/Raw/3661.bmp"
+  ],
+  "Xa_paths": [
+    "/data/czy/datasets/Flickr2K/000717.png",
+    "/data/czy/datasets/Flickr2K/001111.png"
+  ],
+  "shapes": [
+    [
+      2,
+      64,
+      256,
+      256
+    ],
+    [
+      2,
+      128,
+      128,
+      128
+    ],
+    [
+      2,
+      256,
+      64,
+      64
+    ]
+  ],
+  "changed_parameters": 122,
+  "expected_unused_parameters": [
+    "trans_down_1.conv0.bias",
+    "trans_down_1.conv0.weight",
+    "trans_down_2.conv0.bias",
+    "trans_down_2.conv0.weight"
+  ],
+  "checkpoint_sha256": "fa8a2d9b41449adf7df405781bd064350e04deb6df90b170bf55245d73d59c6f",
+  "processed_underwater": 2,
+  "processed_inair": 2,
+  "global_step": 1,
+  "result": "single batch passed; not a completed training epoch",
+  "status": "smoke passed",
+  "end_utc": "2026-12-03T07:49:59.545778+00:00",
+  "failed": 0,
+  "skipped": 0
+}
